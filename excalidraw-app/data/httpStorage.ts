@@ -1,11 +1,13 @@
 import { Socket } from "socket.io-client";
 import { getSyncableElements } from ".";
+import { SAVE_TO_BACKEND_INTERVAL_MS } from "../app_constants";
 import {
   MIME_TYPES,
   getSceneVersion,
   restoreElements,
 } from "../../packages/excalidraw";
 import {
+  AppState,
   BinaryFileData,
   BinaryFileMetadata,
   DataURL,
@@ -14,12 +16,21 @@ import {
   ExcalidrawElement,
   FileId,
 } from "../../packages/excalidraw/element/types";
+import { PRECEDING_ELEMENT_KEY } from "../../packages/excalidraw/constants";
 import { decompressData } from "../../packages/excalidraw/data/encode";
+import { getDefaultAppState } from "../../packages/excalidraw/appState";
 import {
   getAllowedParentOrigins,
   isAllowedParentOrigin,
 } from "../embed/parentMessaging";
 import Portal from "../collab/Portal";
+import {
+  BroadcastedExcalidrawElement,
+  ElementVersion,
+  getMissingElements,
+  isSameVersion,
+  reconcileElements,
+} from "../collab/reconciliation";
 import * as Sentry from "@sentry/browser";
 
 export const encryptElements = async (
@@ -28,7 +39,96 @@ export const encryptElements = async (
   return JSON.stringify(elements);
 };
 
-const httpStorageSceneVersionCache = new WeakMap<Socket, number>();
+type StoredVersion = ElementVersion &
+  Pick<ExcalidrawElement, "id" | "isDeleted">;
+type StoredVersions = Map<ExcalidrawElement["id"], StoredVersion>;
+type SceneVersions = Map<ExcalidrawElement["id"], number>;
+
+/** What storage has, as this client last saw it. */
+const storedVersionsCache = new WeakMap<Socket, StoredVersions>();
+/** The newest version of everything this client has had in its scene. */
+const sceneVersionsCache = new WeakMap<Socket, SceneVersions>();
+/** The last save that left storage up to date, by the order of their start. */
+const lastSaveCache = new WeakMap<Socket, number>();
+let startedSaves = 0;
+
+const getVersions = (elements: readonly ExcalidrawElement[]): StoredVersions =>
+  new Map(
+    elements.map(({ id, version, versionNonce, isDeleted }) => [
+      id,
+      { id, version, versionNonce, isDeleted },
+    ]),
+  );
+
+const hasVersions = (
+  versions: StoredVersions,
+  elements: readonly ExcalidrawElement[],
+) =>
+  elements.every((element) => isSameVersion(versions.get(element.id), element));
+
+export const rememberSceneElements = (
+  socket: Socket,
+  elements: readonly ExcalidrawElement[],
+) => {
+  const versions: SceneVersions = sceneVersionsCache.get(socket) || new Map();
+  for (const { id, version } of elements) {
+    versions.set(id, Math.max(version, versions.get(id) || 0));
+  }
+  sceneVersionsCache.set(socket, versions);
+};
+
+/**
+ * Whether this client had an element from storage in its scene and left it
+ * behind: by cancelling an unfinished arrow, or by opening a file, which may
+ * also bring an older version back. A deletion stays in storage, for the
+ * clients that still have the element.
+ */
+const isLeftBehind = (
+  { id, version, isDeleted }: StoredVersion,
+  elements: StoredVersions,
+  sceneVersions: SceneVersions | undefined,
+) => {
+  const local = elements.get(id);
+  return (
+    (sceneVersions?.get(id) || 0) >= version &&
+    (local ? local.version < version : !isDeleted)
+  );
+};
+
+/**
+ * Leaves out what doesn't belong in the scene: the stored elements that it left
+ * behind, and deletions of what it doesn't have.
+ */
+export const getElementsForScene = <T extends ExcalidrawElement>(
+  socket: Socket,
+  elements: readonly ExcalidrawElement[],
+  storedElements: readonly T[],
+) => {
+  const localVersions = getVersions(elements);
+  const sceneVersions = sceneVersionsCache.get(socket);
+  return storedElements.filter(
+    (element) =>
+      (!element.isDeleted || localVersions.has(element.id)) &&
+      !isLeftBehind(element, localVersions, sceneVersions),
+  );
+};
+
+const isSceneSaved = (
+  socket: Socket,
+  elements: readonly ExcalidrawElement[],
+  sceneVersions = sceneVersionsCache.get(socket),
+) => {
+  const storedVersions = storedVersionsCache.get(socket);
+  const localVersions = getVersions(elements);
+
+  return (
+    !!storedVersions &&
+    hasVersions(storedVersions, elements) &&
+    ![...storedVersions.values()].some((stored) =>
+      isLeftBehind(stored, localVersions, sceneVersions),
+    )
+  );
+};
 
 const HTTP_STORAGE_BACKEND_URL = import.meta.env.VITE_APP_HTTP_SERVER_URL;
 
@@ -178,41 +278,124 @@ export const isSavedToHttpStorage = (
   elements: readonly ExcalidrawElement[],
 ): boolean => {
   if (portal.socket && portal.roomId && portal.roomKey) {
-    const sceneVersion = getSceneVersion(elements);
-
-    return httpStorageSceneVersionCache.get(portal.socket) === sceneVersion;
+    return isSceneSaved(portal.socket, elements);
   }
   // if no room exists, consider the room saved so that we don't unnecessarily
   // prevent unload (there's nothing we could do at that point anyway)
   return true;
 };
 
-const getSyncableElementsFromResponse = async (response: Response) => {
-  return getSyncableElements(JSON.parse((await response.json()).data) || []);
+const getElementsFromResponse = async (response: Response) => {
+  const elements: readonly ExcalidrawElement[] =
+    JSON.parse((await response.json()).data) || [];
+  const authoredIds = new Set(elements.map(({ id }) => id));
+  const ids = new Set<ExcalidrawElement["id"]>();
+
+  // Scenes authored as JSON may miss ids and versions, or repeat an id. An
+  // element has to get the same ones on every read, or a save would take it for
+  // a different one.
+  return elements.map((element, idx) => {
+    let { id } = element;
+    while (!id || ids.has(id) || (id !== element.id && authoredIds.has(id))) {
+      id = `${id || "stored"}-${idx}`;
+    }
+    ids.add(id);
+    return {
+      ...element,
+      id,
+      version: element.version || 1,
+      versionNonce: element.versionNonce ?? 0,
+    };
+  });
 };
 
-// TODO (Jess): Consider adding reconciliation here, similar to firebase impl
+/** Someone may be about to type in an empty text, and restoring deletes it. */
+const isEmptyText = (element: ExcalidrawElement) =>
+  element.type === "text" && !element.text && !element.isDeleted;
+
+const restoreStoredElements = (elements: readonly ExcalidrawElement[]) =>
+  // Re-measure text, as the embed bridge does: scenes authored as JSON carry
+  // guessed text boxes, and the renderer clips text to its stored box.
+  restoreElements(
+    elements.filter((element) => !isEmptyText(element)),
+    null,
+    { repairBindings: true, refreshDimensions: true },
+  );
+
+/** Adds the z-index info that the reconciler needs. */
+const withPrecedingElements = <T extends ExcalidrawElement>(
+  elements: readonly T[],
+) =>
+  elements.map((element, idx) => ({
+    ...element,
+    [PRECEDING_ELEMENT_KEY]: elements[idx - 1]?.id || "^",
+  }));
+
+/** What the scene is missing, restored together with the rest, as on load. */
+const restoreMissingElements = (
+  socket: Socket,
+  localElements: readonly ExcalidrawElement[],
+  storedElements: readonly ExcalidrawElement[],
+  appState: AppState,
+): readonly BroadcastedExcalidrawElement[] => {
+  try {
+    return getMissingElements(
+      localElements,
+      withPrecedingElements(
+        restoreStoredElements(
+          getElementsForScene(socket, localElements, storedElements),
+        ),
+      ),
+      appState,
+    );
+  } catch (error: any) {
+    // It can't be shown here, but it can still be kept in storage.
+    console.error(error);
+    return [];
+  }
+};
+
+/**
+ * Saves the scene without dropping what storage has and this client doesn't:
+ * the stored scene is merged in as if it came from another collaborator.
+ *
+ * Returns the stored elements that the given scene was missing.
+ */
 export const saveToHttpStorage = async (
   portal: Portal,
   elements: readonly ExcalidrawElement[],
   tokenService: TokenService,
-) => {
+  previousSave?: Promise<unknown>,
+): Promise<readonly BroadcastedExcalidrawElement[]> => {
   const { roomId, roomKey, socket } = portal;
-  if (
-    // if no room exists, consider the room saved because there's nothing we can
-    // do at this point
-    !roomId ||
-    !roomKey ||
-    !socket ||
-    isSavedToHttpStorage(portal, elements)
-  ) {
-    return true;
+  // if no room exists, consider the room saved because there's nothing we can
+  // do at this point
+  if (!roomId || !roomKey || !socket) {
+    return [];
   }
+
+  const order = ++startedSaves;
+  // The editor changes elements in place, also during a save. Copy them, and
+  // what this client has had in its scene up to now.
+  const localElements = elements.map((element) => ({ ...element }));
+  rememberSceneElements(socket, localElements);
+  const sceneVersions = new Map(sceneVersionsCache.get(socket));
+
+  // One save at a time, or an older scene could be written last. But a request
+  // that hangs must not hold up the next save forever.
+  await Promise.race([
+    previousSave?.catch(() => {}),
+    new Promise((resolve) => setTimeout(resolve, SAVE_TO_BACKEND_INTERVAL_MS)),
+  ]);
+
+  if (isSceneSaved(socket, localElements, sceneVersions)) {
+    lastSaveCache.set(socket, order);
+    return [];
+  }
+
   const token = await tokenService.getToken();
 
   console.info("[draw] Saving to HTTP storage", roomId, roomKey);
-
-  const sceneVersion = getSceneVersion(elements);
 
   const getResponse = await fetch(`${HTTP_STORAGE_BACKEND_URL}/drawing-data`, {
     method: "POST",
@@ -227,20 +410,49 @@ export const saveToHttpStorage = async (
   });
 
   if (!getResponse.ok && getResponse.status !== 404) {
-    return false;
+    return [];
   }
 
-  if (getResponse.ok) {
-    const existingElements = await getSyncableElementsFromResponse(getResponse);
+  const storedElements = getResponse.ok
+    ? await getElementsFromResponse(getResponse)
+    : [];
 
-    if (existingElements && getSceneVersion(existingElements) >= sceneVersion) {
-      console.info(
-        "[draw] Scene is already saved",
-        sceneVersion,
-        getSceneVersion(existingElements),
-      );
-      return false;
-    }
+  // A newer save got tired of waiting for this one and is done, so what was read
+  // here is out of date.
+  const isOutdated = () => (lastSaveCache.get(socket) || 0) > order;
+  if (isOutdated()) {
+    return [];
+  }
+
+  // Storage takes the newest version even of an element that is being edited
+  // here, so leave this client's app state out of it.
+  const appState = getDefaultAppState() as AppState;
+  const localVersions = getVersions(localElements);
+  const remainingElements = storedElements.filter(
+    (element) => !isLeftBehind(element, localVersions, sceneVersions),
+  );
+  const missingElements = getMissingElements(
+    localElements,
+    withPrecedingElements(remainingElements),
+    appState,
+  );
+  const mergedElements = getSyncableElements(
+    reconcileElements(localElements, missingElements, appState),
+  );
+
+  const restoredElements = missingElements.length
+    ? restoreMissingElements(socket, localElements, remainingElements, appState)
+    : [];
+
+  if (
+    getResponse.ok &&
+    mergedElements.length === storedElements.length &&
+    hasVersions(getVersions(storedElements), mergedElements)
+  ) {
+    console.info("[draw] Scene is already saved");
+    lastSaveCache.set(socket, order);
+    storedVersionsCache.set(socket, getVersions(mergedElements));
+    return restoredElements;
   }
 
   console.info("[draw] Saving drawing data...");
@@ -257,15 +469,18 @@ export const saveToHttpStorage = async (
     body: new URLSearchParams({
       roomId,
       roomKey,
-      data: JSON.stringify(elements),
+      data: JSON.stringify(mergedElements),
     }),
   });
 
-  if (putResponse.ok) {
-    httpStorageSceneVersionCache.set(socket, sceneVersion);
-    return true;
+  if (isOutdated()) {
+    return [];
   }
-  return false;
+  if (putResponse.ok) {
+    lastSaveCache.set(socket, order);
+    storedVersionsCache.set(socket, getVersions(mergedElements));
+  }
+  return restoredElements;
 };
 
 // TODO (Jess): might need to look at getSceneVersion... new is using elements
@@ -290,20 +505,17 @@ export const loadFromHttpStorage = async (
     }),
   });
 
-  const elements = await getSyncableElementsFromResponse(getResponse);
+  const elements = getSyncableElements(
+    await getElementsFromResponse(getResponse),
+  );
 
   console.info("[draw] Loaded scene version", getSceneVersion(elements));
 
   if (socket) {
-    httpStorageSceneVersionCache.set(socket!, getSceneVersion(elements));
+    storedVersionsCache.set(socket, getVersions(elements));
   }
 
-  // Re-measure text, as the embed bridge does: scenes authored as JSON carry
-  // guessed text boxes, and the renderer clips text to its stored box.
-  return restoreElements(elements, null, {
-    repairBindings: true,
-    refreshDimensions: true,
-  });
+  return restoreStoredElements(elements);
 };
 
 export const saveFilesToHttpStorage = async ({

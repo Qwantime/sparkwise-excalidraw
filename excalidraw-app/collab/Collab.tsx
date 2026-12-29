@@ -51,9 +51,11 @@ import {
   SyncableExcalidrawElement,
 } from "../data";
 import {
+  getElementsForScene,
   isSavedToHttpStorage,
   loadFilesFromHttpStorage,
   loadFromHttpStorage,
+  rememberSceneElements,
   saveFilesToHttpStorage,
   saveToHttpStorage,
   TokenService,
@@ -73,6 +75,7 @@ import {
 import { newElementWith } from "../../packages/excalidraw/element/mutateElement";
 import {
   ReconciledElements,
+  getMissingElements,
   reconcileElements as _reconcileElements,
 } from "./reconciliation";
 import { decryptData } from "../../packages/excalidraw/data/encryption";
@@ -313,21 +316,31 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     syncableElements: readonly SyncableExcalidrawElement[],
   ) => {
     try {
-      // TODO (Jess): Firebase uses app state when saving, consider if we should use this too
-      this.inFlightSave = saveToHttpStorage(
+      const { socket } = this.portal;
+      const save = saveToHttpStorage(
         this.portal,
         syncableElements,
         this.tokenService,
-        // this.excalidrawAPI.getAppState(),
+        this.inFlightSave,
       );
-      await this.inFlightSave;
+      this.inFlightSave = save;
+      const storedElements = await save;
 
-      // TODO (Jess): current httpStorage does not use reconciliation, but consider if this should be included
-      // if (this.isCollaborating() && savedData && savedData.reconciledElements) {
-      //   this.handleRemoteSceneUpdate(
-      //     this.reconcileElements(savedData.reconciledElements),
-      //   );
-      // }
+      if (!socket || this.portal.socket !== socket) {
+        return;
+      }
+      // The scene kept changing during the save, and the socket may have brought
+      // the same elements. Updating it clears the undo history, so only do that
+      // for what is still missing.
+      const elements = this.getSceneElementsIncludingDeleted();
+      const missingElements = getMissingElements(
+        elements,
+        getElementsForScene(socket, elements, storedElements),
+        this.excalidrawAPI.getAppState(),
+      );
+      if (missingElements.length) {
+        this.handleRemoteSceneUpdate(this.reconcileElements(missingElements));
+      }
     } catch (error: any) {
       // firestore doesn't return a specific error code when size exceeded
       const sizeExceeded = /is longer than.*?bytes/.test(error.message);
@@ -990,6 +1003,9 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   };
 
   syncElements = (elements: readonly ExcalidrawElement[]) => {
+    if (this.portal.socket) {
+      rememberSceneElements(this.portal.socket, elements);
+    }
     this.broadcastElements(elements);
     this.queueSaveToFirebase();
   };
