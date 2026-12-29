@@ -1,7 +1,10 @@
 import { PRECEDING_ELEMENT_KEY } from "../../packages/excalidraw/constants";
 import { ExcalidrawElement } from "../../packages/excalidraw/element/types";
 import { AppState } from "../../packages/excalidraw/types";
-import { arrayToMapWithIndex } from "../../packages/excalidraw/utils";
+import {
+  arrayToMap,
+  arrayToMapWithIndex,
+} from "../../packages/excalidraw/utils";
 
 export type ReconciledElements = readonly ExcalidrawElement[] & {
   _brand: "reconciledElements";
@@ -10,6 +13,16 @@ export type ReconciledElements = readonly ExcalidrawElement[] & {
 export type BroadcastedExcalidrawElement = ExcalidrawElement & {
   [PRECEDING_ELEMENT_KEY]?: string;
 };
+
+export type ElementVersion = Pick<
+  ExcalidrawElement,
+  "version" | "versionNonce"
+>;
+
+export const isSameVersion = (
+  a: ElementVersion | undefined,
+  b: ElementVersion,
+) => a?.version === b.version && a.versionNonce === b.versionNonce;
 
 const shouldDiscardRemoteElement = (
   localAppState: AppState,
@@ -32,6 +45,23 @@ const shouldDiscardRemoteElement = (
     return true;
   }
   return false;
+};
+
+/** The remote elements that reconciling would add or put over the local ones. */
+export const getMissingElements = <T extends BroadcastedExcalidrawElement>(
+  localElements: readonly ExcalidrawElement[],
+  remoteElements: readonly T[],
+  localAppState: AppState,
+) => {
+  const localElementsMap = arrayToMap(localElements);
+
+  return remoteElements.filter((remote) => {
+    const local = localElementsMap.get(remote.id);
+    return (
+      !isSameVersion(local, remote) &&
+      !shouldDiscardRemoteElement(localAppState, local, remote)
+    );
+  });
 };
 
 export const reconcileElements = (
